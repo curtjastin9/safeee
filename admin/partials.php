@@ -76,7 +76,7 @@ function render_admin_sidebar(string $activeNav, array $adminUser): void
             ['suggestions',   'Suggestions',    'suggestions.php',                   'bulb',   $pendingSug],
         ],
         'Insights & logs' => [
-            ['analytics',     'View Analytics',   'dashboard.php?tab=analytics',     'chart',  0],
+['analytics',     'View Analytics',   'analytics.php',                   'chart',  0],
             ['monitor',       'Monitor Activity', 'dashboard.php?tab=monitor',       'pulse',  0],
             ['gen_reports',   'General Report',   'dashboard.php?tab=gen_reports',   'file',   0],
             ['audit',         'Audit Log',        'dashboard.php?tab=audit',         'audit',  0],
