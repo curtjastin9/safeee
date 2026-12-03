@@ -4,6 +4,7 @@ require_once __DIR__ . '/config/config.php';
 require_once __DIR__ . '/includes/image_helper.php';
 require_once __DIR__ . '/includes/group_logs.php';
 require_once __DIR__ . '/includes/suggestions.php';
+require_once __DIR__ . '/includes/user_settings.php';
 
 $user   = require_login();
 $userId = $user['id'];
@@ -582,6 +583,7 @@ $topCategories = array_values(array_filter($categoriesFlat, fn($c) => $c['parent
     $action = $_POST['action'] ?? '';
 
     suggestions_handle_post($conn, $userId, (string) $action);  
+    user_settings_handle_post($conn, $userId, (string) $action);
 
 
     switch ($action) {
@@ -2539,6 +2541,7 @@ a{color:inherit;text-decoration:none;}
       <?= inbox_nav_link_user($view) ?>
       <?= nav_link('groups', 'Groups', $view, '<circle cx="9" cy="8" r="3"/><path d="M2.5 19c0-3.3 2.9-5.8 6.5-5.8s6.5 2.5 6.5 5.8"/><path d="M16.5 6.5a3 3 0 010 5.8"/>') ?>
       <div class="side-sec">Account</div>
+      <?= nav_link('settings', 'Settings', $view, '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>') ?>
       <?= nav_link('profile', 'My Profile', $view, '<circle cx="12" cy="8" r="4"/><path d="M4 20c0-4.4 3.6-7 8-7s8 2.6 8 7"/>') ?>
       <?= nav_link('suggestions', 'Suggestions', $view, '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0012 3z"/>') ?>
 
@@ -2597,6 +2600,7 @@ a{color:inherit;text-decoration:none;}
 
     <?php endif; ?>
     
+    <?php if ($view === 'settings') { user_settings_render($conn, $userId); } ?>
     <?php if ($view === 'suggestions') { suggestions_render($conn, $userId); } ?>
     <?php if (in_array($view, ['home', 'market'], true)): ?>
       <?php if ($myLat !== null && $myLng !== null && $myLocationSource === 'ip'): ?>
