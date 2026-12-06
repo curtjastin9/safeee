@@ -18,6 +18,7 @@ function validate_registration_data(string $firstName, string $lastName, string 
     $email     = strtolower(clean_input($email));
     $phone     = clean_input($phone);
     if (!is_valid_name($firstName)) $errors[] = 'Please enter a valid first name.';
+        if (chat_find_bad_word($firstName . ' ' . $lastName) !== null) $errors[] = 'Please use your real name — inappropriate language is not allowed.';
     if (!is_valid_name($lastName))  $errors[] = 'Please enter a valid last name.';
     if (!is_valid_email($email))    $errors[] = 'Please enter a valid email address.';
     if (!is_valid_phone($phone))    $errors[] = 'Please enter a valid phone number.';
