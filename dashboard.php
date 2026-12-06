@@ -582,7 +582,11 @@ $topCategories = array_values(array_filter($categoriesFlat, fn($c) => $c['parent
     require_csrf();
     $action = $_POST['action'] ?? '';
 
+      wf_guard_request((int) $userId);
+
     suggestions_handle_post($conn, $userId, (string) $action);  
+
+    
     user_settings_handle_post($conn, $userId, (string) $action);
 
 
