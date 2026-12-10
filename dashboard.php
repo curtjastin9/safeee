@@ -5109,5 +5109,6 @@ document.querySelectorAll('.photo-strip').forEach(function (strip) {
   previewGroup(code);
 })();
 </script>
+<script src="<?= e(defined('BASE_URL') ? BASE_URL : '') ?>/assets/js/mr-safe.js?v=1" defer></script>
 </body>
 </html>

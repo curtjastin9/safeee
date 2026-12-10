@@ -24,6 +24,10 @@ switch ($type) {
         require_role('admin', 'manager');
         $stmt = $conn->prepare('SELECT back_data AS image_data, back_mime AS mime_type FROM government_ids WHERE id = ? LIMIT 1');
         break;
+    case 'id_live':   // Digital ID: optional live photo of the ID inside its official app/site (admin/manager only)
+        require_role('admin', 'manager');
+        $stmt = $conn->prepare('SELECT live_data AS image_data, live_mime AS mime_type FROM government_ids WHERE id = ? LIMIT 1');
+        break;
     case 'selfie':
         require_role('admin', 'manager');
         $stmt = $conn->prepare('SELECT selfie_data AS image_data, selfie_mime AS mime_type FROM face_verifications WHERE id = ? LIMIT 1');

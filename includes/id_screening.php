@@ -31,6 +31,8 @@ require_once __DIR__ . '/id_ocr.php';          // Phase 2 (optional OCR / vision
 require_once __DIR__ . '/id_tuning.php';       // Phase 4 (admin-tuned thresholds + labels)
 id_settings_load();                            // must run before the files below define their defaults
 require_once __DIR__ . '/id_face.php';         // Phase 3 (ID photo vs registered face)
+require_once __DIR__ . '/digital_id_verification.php'; // Digital IDs: QR verification, info matching, explanations
+require_once __DIR__ . '/digital_id_files.php';        // Digital IDs: safe JPG/PNG/WEBP/PDF intake + server-side QR decode
 
 /* ---------------- configuration (override with define() BEFORE including this file) ---------------- */
 if (!defined('ID_SCREEN_ENABLED')) {
@@ -48,6 +50,14 @@ if (!defined('ID_Q_BRIGHT_MAX'))      define('ID_Q_BRIGHT_MAX', 245.0);
 if (!defined('ID_Q_ASPECT_MIN'))      define('ID_Q_ASPECT_MIN', 1.15);      // long/short; a bank-card ID is ~1.59
 if (!defined('ID_Q_ASPECT_MAX'))      define('ID_Q_ASPECT_MAX', 2.10);
 if (!defined('ID_Q_MAX_PIXELS'))      define('ID_Q_MAX_PIXELS', 40000000);  // memory guard
+// Digital IDs (screenshots / downloads / PDF pages) get their OWN limits; the physical-card limits above are untouched.
+// Modern phone screenshots are 2.16-2.22 long/short, so the digital upper bound is 2.45 (>= 3 is a stitched/cropped strip).
+if (!defined('ID_Q_ASPECT_MIN_DIGITAL'))   define('ID_Q_ASPECT_MIN_DIGITAL', 1.0);
+if (!defined('ID_Q_ASPECT_MAX_DIGITAL'))   define('ID_Q_ASPECT_MAX_DIGITAL', 2.45);
+if (!defined('ID_Q_BRIGHT_MIN_DIGITAL'))   define('ID_Q_BRIGHT_MIN_DIGITAL', 20.0);   // dark-mode apps are legitimately dark
+if (!defined('ID_Q_BRIGHT_MAX_DIGITAL'))   define('ID_Q_BRIGHT_MAX_DIGITAL', 252.0);  // white UI backgrounds are legitimately bright
+if (!defined('ID_Q_BLUR_MIN_VAR_DIGITAL')) define('ID_Q_BLUR_MIN_VAR_DIGITAL', 12.0); // mostly-flat UI has few edges; text must still be crisp
+if (!defined('ID_Q_MIN_CONTRAST_DIGITAL')) define('ID_Q_MIN_CONTRAST_DIGITAL', 8.0);  // luma std-dev: below this nothing readable is on screen
 // Phase 2 authenticity thresholds (0-100 suspicion). Auto-reject on authenticity is OFF unless explicitly enabled.
 if (!defined('ID_AUTH_SUSPICIOUS_MIN')) define('ID_AUTH_SUSPICIOUS_MIN', 40);
 if (!defined('ID_AUTH_REJECT_MIN'))     define('ID_AUTH_REJECT_MIN', 95);
@@ -185,13 +195,14 @@ function id_hamming_hex(string $a, string $b): int
  *
  * @return array{ok:bool, issues:string[], metrics:array}
  */
-function id_quality_gate(string $path): array
+function id_quality_gate(string $path, ?array $fmt = null): array
 {
+    $digital = id_format_is_digital($fmt);   // Digital IDs: separate aspect / light / sharpness rules (physical rules unchanged)
     $issues = [];
     $metrics = [];
     $info = @getimagesize($path);
     if ($info === false) {
-        return ['ok' => false, 'issues' => ['We could not read this image. Please upload a JPG, PNG or WEBP photo.'], 'metrics' => []];
+        return ['ok' => false, 'issues' => ['We could not read this image. Please upload a JPG, PNG or WEBP' . ($digital ? ' (or a PDF)' : '') . ' file.'], 'metrics' => []];
     }
     [$w, $h] = $info;
     $metrics['width'] = $w;
@@ -208,7 +219,11 @@ function id_quality_gate(string $path): array
     }
     $ratio = $short > 0 ? $long / $short : 0.0;
     $metrics['aspect'] = round($ratio, 2);
-    if ($ratio < ID_Q_ASPECT_MIN || $ratio > ID_Q_ASPECT_MAX) {
+    if ($digital) {
+        if ($ratio < ID_Q_ASPECT_MIN_DIGITAL || $ratio > ID_Q_ASPECT_MAX_DIGITAL) {
+            $issues[] = 'This screenshot looks cropped or stitched (shape ' . round($ratio, 2) . ':1). Capture the whole Digital ID screen without cutting off the top or bottom.';
+        }
+    } elseif ($ratio < ID_Q_ASPECT_MIN || $ratio > ID_Q_ASPECT_MAX) {
         $issues[] = 'The ID looks cropped or not fully in frame. Show the whole card or page with all four edges visible.';
     }
 
@@ -227,6 +242,7 @@ function id_quality_gate(string $path): array
     unset($img);
     $grey = [];
     $sum = 0.0;
+    $sumSq = 0.0;
     for ($y = 0; $y < $th; $y++) {
         $row = [];
         for ($x = 0; $x < $tw; $x++) {
@@ -234,12 +250,18 @@ function id_quality_gate(string $path): array
             $l = 0.299 * (($c >> 16) & 255) + 0.587 * (($c >> 8) & 255) + 0.114 * ($c & 255);
             $row[] = $l;
             $sum += $l;
+            $sumSq += $l * $l;
         }
         $grey[] = $row;
     }
     unset($g);
     $mean = $sum / ($tw * $th);
     $metrics['brightness'] = round($mean, 1);
+    $contrast = sqrt(max(0.0, $sumSq / ($tw * $th) - $mean * $mean));
+    $metrics['contrast'] = round($contrast, 1);
+    $bMin = $digital ? ID_Q_BRIGHT_MIN_DIGITAL : ID_Q_BRIGHT_MIN;
+    $bMax = $digital ? ID_Q_BRIGHT_MAX_DIGITAL : ID_Q_BRIGHT_MAX;
+    $blurMin = $digital ? ID_Q_BLUR_MIN_VAR_DIGITAL : ID_Q_BLUR_MIN_VAR;
 
     // Variance of the Laplacian: low = few sharp edges = blurry.
     $n = 0; $s = 0.0; $s2 = 0.0;
@@ -252,13 +274,18 @@ function id_quality_gate(string $path): array
     $var = $n > 0 ? ($s2 / $n) - ($s / $n) ** 2 : 0.0;
     $metrics['sharpness'] = round($var, 1);
 
-    if ($mean < ID_Q_BRIGHT_MIN) {
-        $issues[] = 'The photo is too dark. Take it in good light, without shadows over the ID.';
-    } elseif ($mean > ID_Q_BRIGHT_MAX) {
-        $issues[] = 'The photo is washed out / overexposed. Avoid flash glare and strong direct light.';
+    if ($mean < $bMin) {
+        $issues[] = $digital ? 'The Digital ID image is too dark to read. Raise the screen brightness and capture it again.'
+                             : 'The photo is too dark. Take it in good light, without shadows over the ID.';
+    } elseif ($mean > $bMax) {
+        $issues[] = $digital ? 'The Digital ID image is almost completely white — the details are not visible. Capture it again.'
+                             : 'The photo is washed out / overexposed. Avoid flash glare and strong direct light.';
+    }
+    if ($digital && $contrast < ID_Q_MIN_CONTRAST_DIGITAL && $mean >= $bMin && $mean <= $bMax) {
+        $issues[] = 'No readable ID content is visible in this image (it is almost one flat colour). Upload the screen that shows your Digital ID details.';
     }
     // Very dark / washed-out photos always have low contrast, so only report blur when exposure is fine.
-    if ($var < ID_Q_BLUR_MIN_VAR && $mean >= ID_Q_BRIGHT_MIN && $mean <= ID_Q_BRIGHT_MAX) {
+    if ($var < $blurMin && $mean >= $bMin && $mean <= $bMax) {
         $issues[] = 'The photo is blurry. Hold the phone steady, let it focus, and make sure the text is readable.';
     }
     return ['ok' => !$issues, 'issues' => $issues, 'metrics' => $metrics];
@@ -463,11 +490,14 @@ function check_passport_mrz(array $mrzLines, string $declaredNormNumber): array
 }
 
 /** Same ID number already on another account -> hard reject. */
-function check_duplicate_number(mysqli $conn, int $userId, ?string $numberHash): array
+function check_duplicate_number(mysqli $conn, int $userId, ?string $numberHash, array $alsoHashes = []): array
 {
     if ($numberHash === null) return id_check('duplicate_number', 'skip', 'No ID number, so duplicates could not be checked.');
-    $stmt = $conn->prepare('SELECT user_id FROM government_ids WHERE id_number_hash = ? AND user_id <> ? LIMIT 1');
-    $stmt->bind_param('si', $numberHash, $userId);
+    // $alsoHashes: the same number stored under another type key (physical card <-> its Digital ID copy).
+    $all = array_values(array_unique(array_merge([$numberHash], $alsoHashes)));
+    $in = implode(',', array_fill(0, count($all), '?'));
+    $stmt = $conn->prepare("SELECT user_id FROM government_ids WHERE id_number_hash IN ($in) AND user_id <> ? LIMIT 1");
+    $stmt->bind_param(str_repeat('s', count($all)) . 'i', ...[...$all, $userId]);
     $stmt->execute();
     $row = $stmt->get_result()->fetch_assoc();
     $stmt->close();
@@ -509,9 +539,26 @@ function check_duplicate_image(mysqli $conn, int $userId, ?string $sha256, ?stri
     return id_check('duplicate_image', 'pass', 'Image is not used by another account.');
 }
 
+/**
+ * May this Digital ID type EVER be auto-approved? Only when (a) the format no longer forces admin review OR the operator
+ * deliberately opted in, AND (b) a trusted verification method (key / government endpoint) exists. Both are off by default.
+ */
+function id_digital_autopass_allowed(array $fmt): bool
+{
+    if (!id_format_is_digital($fmt)) return false;
+    if (!digid_official_verification_available()) return false;
+    return !$fmt['always_admin'] || ID_DIGITAL_AUTOPASS;
+}
+
 /** Weak / unknown ID types are never auto-decided. */
 function check_id_strength(array $fmt): array
 {
+    if (id_format_is_digital($fmt)) {
+        if (id_digital_autopass_allowed($fmt)) {
+            return id_check('id_type_policy', 'pass', $fmt['label'] . ' may be auto-approved: official verification is configured and Digital ID auto-approval is switched on (it still needs a VERIFIED QR and every other check).');
+        }
+        return id_check('id_type_policy', 'skip', $fmt['label'] . ' is always reviewed by an admin until an official verification method is configured and Digital ID auto-approval is switched on (SAFETRADE_DIGITAL_ID_AUTOPASS=1).');
+    }
     if ($fmt['always_admin']) {
         return id_check('id_type_policy', 'warn', $fmt['label'] . ' is a weak/unstructured ID type — always reviewed by an admin.');
     }
@@ -638,9 +685,12 @@ function check_ocr_consistency(string $typeKey, string $typedNumberNorm, string 
     if ($vision && ($vision['id_type'] ?? 'unknown') !== 'unknown') $detected[] = (string) $vision['id_type'];
     if ($ocrText !== null) $detected = array_merge($detected, id_ocr_detect_types($ocrText));
     $detected = array_values(array_unique($detected));
+    $accepts = id_formats()[$typeKey]['accepts_detected'] ?? [$typeKey];
     if ($typeKey === 'other' || !$detected) {
         $checks[] = id_check('ocr_id_type', 'na', 'Could not tell the ID type from the photo.');
-    } elseif (in_array($typeKey, $detected, true)) {
+    } elseif ($accepts === 'any') {
+        $checks[] = id_check('ocr_id_type', 'na', 'A Digital ID app/portal can display any government ID, so the printed ID type is not compared.');
+    } elseif (array_intersect((array) $accepts, $detected)) {
         $checks[] = id_check('ocr_id_type', 'pass', 'The photo looks like the selected ID type (' . $sel . ').');
     } else {
         $names = array_map(static fn(string $k): string => id_formats()[$k]['label'] ?? $k, $detected);
@@ -653,8 +703,9 @@ function check_ocr_consistency(string $typeKey, string $typedNumberNorm, string 
  * Edit / AI / screenshot likelihood 0-100 (higher = more suspicious). NOT proof either way.
  * @return array{check:array, score:?int}
  */
-function check_authenticity(?array $forensics, ?array $vision): array
+function check_authenticity(?array $forensics, ?array $vision, ?array $fmt = null): array
 {
+    $digital = id_format_is_digital($fmt);
     $f = $forensics['score'] ?? null;
     $v = $vision['risk'] ?? null;
     if ($f === null && $v === null) {
@@ -666,6 +717,9 @@ function check_authenticity(?array $forensics, ?array $vision): array
     if ($vision && !empty($vision['notes'])) $why[] = 'Vision note: ' . $vision['notes'];
     $detail = 'Suspicion score ' . $score . '/100 (forensics ' . $f . ($v !== null ? ', vision ' . $v : ', vision off') . '). ' . ($why ? implode(' ', $why) : 'No red flags found.');
 
+    if ($digital) $detail .= ' (Digital ID: screenshots, PNG/PDF files and missing camera data are expected and were NOT counted.)';
+    $editedFlag = $digital && in_array('edited', $forensics['flags'] ?? [], true);
+    if ($editedFlag && $score < ID_AUTH_SUSPICIOUS_MIN) $score = ID_AUTH_SUSPICIOUS_MIN;   // an editing program in the metadata of a government Digital ID is always worth a look
     if ($score >= ID_AUTH_REJECT_MIN) {
         if (ID_AUTH_AUTOREJECT) {
             return ['score' => $score, 'check' => id_check('authenticity', 'fail', $detail, 'hard',
@@ -674,14 +728,24 @@ function check_authenticity(?array $forensics, ?array $vision): array
         return ['score' => $score, 'check' => id_check('authenticity', 'warn', $detail . ' (Above the auto-reject line, but authenticity auto-reject is switched off.)', 'soft', '', 'high')];
     }
     if ($score >= ID_AUTH_SUSPICIOUS_MIN) {
-        return ['score' => $score, 'check' => id_check('authenticity', 'warn', $detail, 'soft', '', $score >= 70 ? 'high' : 'medium')];
+        return ['score' => $score, 'check' => id_check('authenticity', 'warn', $detail, 'soft', '', ($score >= 70 || $editedFlag) ? 'high' : 'medium')];
     }
     return ['score' => $score, 'check' => id_check('authenticity', 'pass', $detail . ' (No red flags is not proof the ID is genuine.)')];
 }
 
 /** Photo of a screen / photocopy => admin. */
-function check_capture_type(?array $forensics, ?array $vision): array
+function check_capture_type(?array $forensics, ?array $vision, ?array $fmt = null): array
 {
+    if (id_format_is_digital($fmt)) {
+        // A Digital ID IS a screen capture or a download: that alone is never suspicious. A camera photo of a screen is accepted as
+        // a way of presenting it (not proof). Only a printout/photocopy defeats the point of a *digital* credential.
+        $notes = ['screenshots, PNG/PDF files and downloads are expected for a Digital ID'];
+        if ($vision && !empty($vision['screen_photo'])) $notes[] = 'the vision model thinks it is a camera photo of a screen (accepted, but not proof — authenticity checks still apply)';
+        if ($vision && !empty($vision['photocopy'])) {
+            return id_check('capture_type', 'warn', 'The vision model thinks this is a printout/photocopy, not a digital document. Ask for the real Digital ID. (' . implode('; ', $notes) . '.)', 'soft', '', 'medium');
+        }
+        return id_check('capture_type', 'pass', 'Digital ID capture type OK: ' . implode('; ', $notes) . '.');
+    }
     $hits = [];
     if (in_array('screenshot', $forensics['flags'] ?? [], true)) $hits[] = 'file metadata/size suggests a screenshot';
     if ($vision && !empty($vision['screen_photo'])) $hits[] = 'vision model thinks it is a photo of a screen';
@@ -700,6 +764,7 @@ function check_capture_type(?array $forensics, ?array $vision): array
  */
 function id_decide(array $checks, array $fmt): array
 {
+    if (id_format_is_digital($fmt)) return id_decide_digital($checks, $fmt);   // separate rules; physical IDs below are untouched
     $hard = $needsAdmin = $softFlags = [];
     foreach ($checks as $c) {
         if ($c['result'] === 'fail' && $c['severity'] === 'hard') {
@@ -737,6 +802,54 @@ function id_decide(array $checks, array $fmt): array
     foreach ($softFlags as $c) {
         if (($c['risk'] ?? '') === 'high') { $risk = 'high'; break; }
     }
+    return ['outcome' => 'admin', 'risk_level' => $risk, 'reasons' => $reasons ?: ['Sent for manual review.']];
+}
+
+/**
+ * Decision rules for Digital IDs.
+ *
+ *   hard fail (expired, invalid signature/endpoint, authenticated QR contradicts the typed data, QR or ID or image
+ *              reused on another account, clearly different face, authenticity auto-reject)        -> reject
+ *   anything unverified / missing QR / unverifiable QR / mismatch / manipulation signs / warnings    -> admin
+ *   eligible for auto-approval ONLY when ALL of: an official verification method is configured, the operator allowed
+ *   Digital ID auto-approval (always_admin is true by default), the QR result is VERIFIED, the QR data matches, the
+ *   face matches, authenticity is clean, OCR/vision confirm number (and expiry when there is one), the name matches,
+ *   the ID is not expired and not a duplicate. OCR or QR decoding alone can never approve anything.
+ *
+ * @param array[] $checks
+ * @return array{outcome:string, risk_level:string, reasons:string[]}
+ */
+function id_decide_digital(array $checks, array $fmt): array
+{
+    $hard = $needsAdmin = $softFlags = [];
+    $by = [];
+    foreach ($checks as $c) {
+        $by[$c['name']] = $c['result'];
+        if ($c['result'] === 'fail' && $c['severity'] === 'hard') $hard[] = $c;
+        elseif ($c['result'] === 'fail' || $c['result'] === 'warn') { $needsAdmin[] = $c; $softFlags[] = $c; }
+        elseif ($c['result'] === 'skip') $needsAdmin[] = $c;
+    }
+    if ($hard) {
+        $reasons = [];
+        foreach ($hard as $c) $reasons[] = $c['user_msg'] !== '' ? $c['user_msg'] : $c['detail'];
+        return ['outcome' => 'reject', 'risk_level' => 'high', 'reasons' => $reasons];
+    }
+    $reasons = [];
+    foreach ($needsAdmin as $c) $reasons[] = $c['detail'];
+
+    $need = ['qr_authenticity', 'qr_match', 'face_match', 'authenticity', 'name_match', 'ocr_number', 'duplicate_number', 'duplicate_image'];
+    $eligible = !$needsAdmin && id_digital_autopass_allowed($fmt);
+    foreach ($need as $n) if (($by[$n] ?? '') !== 'pass') $eligible = false;
+    if (!in_array($by['expiry'] ?? '', ['pass', 'na'], true) || !in_array($by['ocr_expiry'] ?? 'na', ['pass', 'na'], true)) $eligible = false;
+    foreach (['qr_duplicate', 'face_duplicate'] as $n) if (isset($by[$n]) && !in_array($by[$n], ['pass', 'na'], true)) $eligible = false;
+
+    if ($eligible) return ['outcome' => 'pass', 'risk_level' => 'low', 'reasons' => ['Digital ID: the QR was authenticated by an official method and every other check passed.']];
+
+    if (!id_digital_autopass_allowed($fmt)) {
+        $reasons[] = 'Digital IDs are always reviewed by an admin until an official verification method is configured and Digital ID auto-approval is switched on.';
+    }
+    $risk = $softFlags ? 'medium' : ($needsAdmin ? 'medium' : 'low');
+    foreach ($softFlags as $c) if (($c['risk'] ?? '') === 'high') { $risk = 'high'; break; }
     return ['outcome' => 'admin', 'risk_level' => $risk, 'reasons' => $reasons ?: ['Sent for manual review.']];
 }
 
@@ -909,6 +1022,7 @@ function screen_government_id(mysqli $conn, int $userId, int $govIdRow, array $c
     $typeKey = id_format_key_for_label((string) $gov['id_type']);
     $fmt     = $typeKey !== null ? id_formats()[$typeKey] : id_formats()['other'];
     $typeKey ??= 'other';
+    $isDigital = id_format_is_digital($fmt);
 
     $checks = [];
     $extracted = ['typed_name' => (string) ($context['registered_name'] ?? '')];
@@ -921,7 +1035,12 @@ function screen_government_id(mysqli $conn, int $userId, int $govIdRow, array $c
         $decision = ['outcome' => 'admin', 'risk_level' => 'medium', 'reasons' => ['Automatic screening is switched off — manual review.']];
     } else {
         $normNumber = id_normalize_number((string) ($declared['id_number'] ?? ''));
-        $numberHash = $normNumber !== '' ? id_number_hash($typeKey, $normNumber) : null;
+        // Duplicate hashes use the type's hash_key so a physical PhilSys card and its ePhilID share one hash.
+        $numberHash = $normNumber !== '' ? id_number_hash($fmt['hash_key'] ?? $typeKey, $normNumber) : null;
+        $alsoHashes = [];
+        if ($normNumber !== '') {
+            foreach (id_duplicate_hash_keys($typeKey) as $hk) $alsoHashes[] = id_number_hash($hk, $normNumber);
+        }
         if ($numberHash !== null) {
             $stmt = $conn->prepare('UPDATE government_ids SET id_number_hash = ? WHERE id = ?');
             $stmt->bind_param('si', $numberHash, $govIdRow);
@@ -930,6 +1049,41 @@ function screen_government_id(mysqli $conn, int $userId, int $govIdRow, array $c
         }
         $extracted['id_number_masked'] = id_mask_number($normNumber);
         $extracted['expiry_typed']     = (string) ($declared['expiry'] ?? '');
+
+        // ---------------- PHASE 2: names, OCR / vision cross-checks, authenticity ----------------
+        // Optional evidence. Failure here must never stop the screening (everything is try/caught).
+        $p2 = $context['phase2'] ?? null;                       // injectable for tests
+        $forensics = $context['forensics'] ?? null;            // computed from the RAW upload in register.php
+        if ($p2 === null && (id_ocr_enabled() || id_vision_enabled())) {
+            try {
+                $img = $conn->prepare('SELECT front_data, front_mime FROM government_ids WHERE id = ? LIMIT 1');
+                $img->bind_param('i', $govIdRow);
+                $img->execute();
+                $imgRow = $img->get_result()->fetch_assoc();
+                $img->close();
+                if ($imgRow && !empty($imgRow['front_data'])) {
+                    $p2 = id_phase2_gather((string) $imgRow['front_data'], (string) ($imgRow['front_mime'] ?: 'image/jpeg'), $fmt['label'], $isDigital);
+                }
+            } catch (Throwable $e) {
+                error_log('[SafeTrade] phase2 gather failed: ' . $e->getMessage());
+            }
+        }
+        $vision  = is_array($p2) ? ($p2['vision'] ?? null) : null;
+        $ocrText = is_array($p2) ? ($p2['text'] ?? null) : null;
+
+        // ---------------- DIGITAL ID: QR verification (needs the OCR/vision evidence gathered above) ----------------
+        $qr = null;
+        $digitalChecks = [];
+        if ($isDigital) {
+            $qrIn = $context['qr'] ?? ['state' => 'absent', 'payload' => '', 'source' => 'none', 'notes' => []];
+            $qr = digid_verify_qr($qrIn + [
+                'typed'   => ['name' => (string) ($context['registered_name'] ?? ''), 'number' => $normNumber, 'expiry' => (string) ($declared['expiry'] ?? '')],
+                'visible' => ['vision' => $vision, 'ocr_text' => $ocrText],
+            ]);
+            $digitalChecks = digid_checks_from_qr($qr);
+            $digitalChecks[] = digid_check_duplicate_qr($conn, $userId, $qr['payload_hash']);
+            $digitalChecks[] = digid_check_live_presentation((array) ($context['live'] ?? []));
+        }
 
         $effectiveExpiry = (string) ($declared['expiry'] ?? '');
 
@@ -953,41 +1107,28 @@ function screen_government_id(mysqli $conn, int $userId, int $govIdRow, array $c
                 }
             }
         }
+        if ($isDigital && $qr !== null && $qr['authenticated'] && $qr['qr_expiry'] !== null) {
+            if ($effectiveExpiry !== '' && $effectiveExpiry !== $qr['qr_expiry']) {
+                $checks[] = id_check('expiry_consistency', 'warn', 'Typed expiry ' . $effectiveExpiry . ' differs from the expiry in the authenticated QR (' . $qr['qr_expiry'] . ').', 'soft', '', 'high');
+            }
+            $effectiveExpiry = $qr['qr_expiry'];   // authenticated data wins over what was typed
+        }
         $extracted['expiry_used'] = $effectiveExpiry;
 
         $checks[] = check_number_format($typeKey, $normNumber);
         $checks[] = check_id_type_match($typeKey, $normNumber);
         $checks[] = check_expiry($effectiveExpiry, $fmt);
-        $checks[] = check_duplicate_number($conn, $userId, $numberHash);
+        $checks[] = check_duplicate_number($conn, $userId, $numberHash, $alsoHashes);
         $checks[] = check_duplicate_image($conn, $userId, (string) $gov['image_hash'], (string) $gov['image_phash']);
         $checks[] = check_id_strength($fmt);
 
-        // ---------------- PHASE 2: names, OCR / vision cross-checks, authenticity ----------------
-        // Optional evidence. Failure here must never stop the screening (everything is try/caught).
-        $p2 = $context['phase2'] ?? null;                       // injectable for tests
-        $forensics = $context['forensics'] ?? null;            // computed from the RAW upload in register.php
-        if ($p2 === null && (id_ocr_enabled() || id_vision_enabled())) {
-            try {
-                $img = $conn->prepare('SELECT front_data, front_mime FROM government_ids WHERE id = ? LIMIT 1');
-                $img->bind_param('i', $govIdRow);
-                $img->execute();
-                $imgRow = $img->get_result()->fetch_assoc();
-                $img->close();
-                if ($imgRow && !empty($imgRow['front_data'])) {
-                    $p2 = id_phase2_gather((string) $imgRow['front_data'], (string) ($imgRow['front_mime'] ?: 'image/jpeg'), $fmt['label']);
-                }
-            } catch (Throwable $e) {
-                error_log('[SafeTrade] phase2 gather failed: ' . $e->getMessage());
-            }
-        }
-        $vision  = is_array($p2) ? ($p2['vision'] ?? null) : null;
-        $ocrText = is_array($p2) ? ($p2['text'] ?? null) : null;
 
         $checks[] = check_name_match((string) ($context['registered_name'] ?? ''), $mrzFields ?: null, $vision, $ocrText);
         foreach (check_ocr_consistency($typeKey, $normNumber, $effectiveExpiry, $vision, $ocrText) as $c) $checks[] = $c;
-        $auth = check_authenticity($forensics, $vision);
+        $auth = check_authenticity($forensics, $vision, $fmt);
         $checks[] = $auth['check'];
-        $checks[] = check_capture_type($forensics, $vision);
+        $checks[] = check_capture_type($forensics, $vision, $fmt);
+        foreach ($digitalChecks as $dc) $checks[] = $dc;
         $authScore = $auth['score'];
 
         // What the ID looks like it is (for the admin panel).
@@ -1031,6 +1172,13 @@ function screen_government_id(mysqli $conn, int $userId, int $govIdRow, array $c
         $checks[] = check_face_other_accounts($conn, $userId, $idFace['descriptor']);
         $extracted['face'] = ['status' => $idFace['status'], 'faces_on_id' => $idFace['faces'], 'detector_score' => $idFace['score'], 'face_width_px' => $idFace['box_w']];
 
+        // Digital ID: the explanation (verified / unverified / suspicious / invalid) is built from the checks that actually ran.
+        if ($isDigital && $qr !== null) {
+            $dsum = digid_summarize($checks, $qr);
+            $extracted['digital'] = digid_extracted_record($qr, $dsum, (array) ($context['file'] ?? []), (array) ($context['live'] ?? []), (array) ($forensics['reasons'] ?? []));
+            $extracted['digital']['type_key'] = $typeKey;
+        }
+
         $decision = id_decide($checks, $fmt);
     }
 
@@ -1058,6 +1206,12 @@ function screen_government_id(mysqli $conn, int $userId, int $govIdRow, array $c
     $stmt->bind_param('i', $userId);
     $stmt->execute();
     $stmt->close();
+
+    if ($isDigital && isset($qr, $dsum)) {
+        digid_record($conn, $userId, $govIdRow, $screeningId, $typeKey, $qr, $dsum['status']);
+        audit_log(null, 'system.digital_id.checked', 'user', $userId,
+            'type=' . $typeKey . ' qr=' . $qr['state'] . '/' . $qr['result'] . ' method=' . $qr['method'] . ' status=' . $dsum['status']);   // no payload, no personal data
+    }
 
     audit_log(null, 'system.id_screening.' . $outcome, 'user', $userId,
         'attempt=' . $attemptNo . ' risk=' . $decision['risk_level'] . ' type=' . $typeKey . ' | ' . implode(' | ', $decision['reasons']));

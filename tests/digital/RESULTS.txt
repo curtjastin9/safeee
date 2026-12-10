@@ -1,0 +1,98 @@
+PASS  format digital_app
+PASS  format digital_ephilid
+PASS  format digital_portal
+PASS  physical formats untouched
+PASS  S12 1080x2400 (2.22) screenshot accepted as Digital ID
+PASS  same file still rejected as a PHYSICAL id (ratio rule unchanged)
+PASS  dark-mode screenshot accepted
+PASS  iPhone 1170x2532 accepted
+PASS  card-shaped download accepted
+PASS  blurry digital ID still rejected
+PASS  blank/white image rejected
+PASS  3.3:1 stitched strip rejected as cropped
+PASS  S10 physical card photo still passes the physical gate
+PASS  digital PNG screenshot: score 0, no screenshot flag
+PASS  same PNG as physical ID still penalised (+5 +10 +25)
+PASS  S7 digital PNG with Photoshop text chunk -> edited flag
+PASS  S7 digital JPEG with Photoshop EXIF -> edited flag
+PASS  capture: screenshot/screen photo not a warning for digital
+PASS  capture: physical still warns
+PASS  authenticity: edited digital -> warn HIGH
+PASS  S3 valid signed QR + matching data -> VERIFIED
+PASS  forged signature -> INVALID(signature)
+PASS  tampered payload -> INVALID
+PASS  S6 authentic QR of someone else -> MISMATCH
+PASS  S5 plain URL never VERIFIED
+PASS  plain text matching typed data is still UNVERIFIED
+PASS  trusted-domain link, endpoint unreachable -> UNVERIFIED (not VERIFIED)
+PASS  official endpoint says valid + data matches -> VERIFIED
+PASS  official endpoint says invalid -> INVALID(endpoint)
+PASS  endpoint 503 -> UNVERIFIED (failure never becomes success)
+PASS  look-alike domain is not trusted
+PASS  http:// (not https) never trusted
+PASS  empty payload -> INVALID(malformed)
+PASS  S: QR missing -> UNVERIFIED/absent
+PASS  S4 unreadable QR -> UNVERIFIED/unreadable
+PASS  alg=none token never accepted
+PASS  authentic QR contradicts what the image shows (vision) -> MISMATCH
+PASS  noisy OCR (value not found) is inconclusive, not a mismatch
+PASS  authentic QR, typed NAME differs -> MISMATCH
+PASS  payload never stored raw: hash only
+PASS  client-only QR is flagged as an unverified claim + control chars stripped
+PASS  server decode wins over browser payload and the difference is noted
+PASS  payload is length-capped
+PASS  SSRF guard: private/loopback IPs refused
+PASS  digid_http_get refuses http://
+PASS  unconfirmed key is not loaded
+PASS  server decode ephilid_signed_ok.png
+PASS  server decode ephilid_plain_url.png
+PASS  server decode: no QR -> none
+PASS  S4 server decode: blurred QR -> none (unreadable)
+PASS  zbarimg engine decodes the same image
+PASS  zbarimg decodes ephilid_dark_mode.png
+PASS  zbarimg decodes ephilid_iphone_small_qr.png
+PASS  zbarimg decodes ephilid_signed_ok.png
+PASS  PNG named .jpg accepted by CONTENT type
+PASS  PHP code renamed .jpg rejected
+PASS  GIF renamed .png rejected
+PASS  PDF supported on this server (poppler)
+PASS  S2 valid 1-page PDF accepted and rasterised
+PASS  QR decoded from the rasterised PDF page
+PASS  PDF page passes digital quality gate
+PASS  PDF refused for NON-digital ID types
+PASS  5-page PDF rejected (limit 3)
+PASS  PDF with /JavaScript rejected
+PASS  corrupt "PDF" rejected
+PASS  oversized PDF rejected
+PASS  S1/S3 verified QR + all checks: outcome ADMIN (always_admin) but status VERIFIED with reasons
+PASS  ...user is NOT auto-approved
+PASS  ...extracted_json holds no raw payload / full name
+PASS  ...audit row written with hash only
+PASS  S: same signed QR on a 2nd account -> hard reject (QR reuse)
+PASS  S5 unverifiable QR -> admin, status UNVERIFIED
+PASS  QR missing -> admin, status UNVERIFIED
+PASS  S4 unreadable QR -> admin
+PASS  S6 authentic QR with someone else's data -> REJECT
+PASS  S6b unsigned QR disagrees with typed data -> admin HIGH (not reject)
+PASS  forged signature -> REJECT, status INVALID
+PASS  S8 authenticated QR says expired -> REJECT
+PASS  S8b typed expiry in the past -> REJECT
+PASS  S7 edited digital ID (Photoshop metadata) -> admin HIGH, status SUSPICIOUS, never VERIFIED
+PASS  S7b vision sees tampering -> admin HIGH / suspicious
+PASS  S1 ePhilID screenshot w/o QR: NOT flagged as fake for being a screenshot (authenticity pass)
+PASS  S9 duplicate Digital ID number -> REJECT
+PASS  S9b ePhilID number already used by a PHYSICAL PhilSys ID -> REJECT
+PASS  generic digital app type works (no fixed number format)
+PASS  autopass impossible by default (reuse or always_admin)
+PASS  id_decide_digital: all checks pass but always_admin -> admin
+PASS  id_decide_digital: all pass, always_admin lifted, official verification configured -> pass (eligible)
+PASS  id_decide_digital: QR only decoded (unverified) can never pass
+PASS  id_decide_digital: OCR missing -> admin
+PASS  no issuers configured -> official verification unavailable -> never autopass
+PASS  (sanity) config restored
+PASS  S11 passport with valid MRZ unaffected (not rejected; format/MRZ checks run)
+PASS  S11 passport: mrz check still runs, no digital checks added
+PASS  S10 physical license: decision pipeline unchanged (admin/pass, never digital rules)
+PASS  S10 physical forensics for a camera JPEG: no penalty
+
+PASS: 96   FAIL: 0

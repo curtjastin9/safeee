@@ -481,5 +481,6 @@ document.querySelectorAll('.photo-strip').forEach(function (strip) {
   }, { passive: true });
 });
 </script>
+<script src="<?= e($base) ?>/assets/js/mr-safe.js?v=1" defer></script>
 </body>
 </html>

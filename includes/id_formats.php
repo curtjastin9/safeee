@@ -30,6 +30,13 @@ declare(strict_types=1);
  *   requires_mrz     passport: the two machine-readable lines must be typed in
  *   strength         strong | medium | weak   (only 'strong' can ever be auto-passed)
  *   always_admin     weak / unknown types: always escalate to an admin
+ *   is_digital       Digital ID (screenshot / downloaded file / PDF of a government app or portal).
+ *                    Gets ID-type-aware forensics, quality gate and decision rules (see
+ *                    includes/digital_id_verification.php). Screenshots and PNGs are EXPECTED here.
+ *   hash_key         which type key the duplicate-number hash is computed under, so the same
+ *                    number on a physical card and its digital copy is still caught as a duplicate.
+ *   accepts_detected ID types the photo/OCR may look like without it being a type mismatch
+ *                    ('any' = a generic digital wallet/portal can display any government ID).
  * ---------------------------------------------------------------------
  */
 function id_formats(): array
@@ -148,6 +155,59 @@ function id_formats(): array
             'strength'        => 'weak',
             'always_admin'    => true,
         ],
+        // ------------------------------------------------------------------
+        // DIGITAL IDs. strength 'medium' + always_admin true: nothing here can be auto-approved
+        // until an official verification method (trusted signature key or government endpoint)
+        // is configured AND the admin opts in (SAFETRADE_DIGITAL_ID_AUTOPASS=1). See README_DIGITAL_ID.md.
+        // ------------------------------------------------------------------
+        'digital_app' => [
+            'label'            => 'Digital ID (Official Government Application)',
+            'number_label'     => 'ID number shown on the Digital ID',
+            'number_example'   => '',
+            'number_regex'     => null,          // the app can display many ID types; no single format
+            'enforce_format'   => false,
+            'requires_number'  => true,
+            'has_expiry'       => true,
+            'requires_expiry'  => false,
+            'requires_mrz'     => false,
+            'strength'         => 'medium',
+            'always_admin'     => true,          // until reliable digital verification is implemented
+            'is_digital'       => true,
+            'hash_key'         => 'digital_app',
+            'accepts_detected' => 'any',
+        ],
+        'digital_ephilid' => [
+            'label'            => 'Digital ID (ePhilID)',
+            'number_label'     => 'PhilSys number (PSN / PCN) on the ePhilID',
+            'number_example'   => '1234-5678-9012-3456',
+            'number_regex'     => '/^(\d{12}|\d{16})$/',   // same PSN / PCN shapes as the physical PhilSys ID
+            'enforce_format'   => false,
+            'requires_number'  => true,
+            'has_expiry'       => true,
+            'requires_expiry'  => false,
+            'requires_mrz'     => false,
+            'strength'         => 'medium',
+            'always_admin'     => true,
+            'is_digital'       => true,
+            'hash_key'         => 'philsys',     // same person-number as the physical PhilSys ID -> same duplicate hash
+            'accepts_detected' => ['digital_ephilid', 'philsys'],
+        ],
+        'digital_portal' => [
+            'label'            => 'Digital ID (Official Government Website or Portal)',
+            'number_label'     => 'ID number shown on the Digital ID',
+            'number_example'   => '',
+            'number_regex'     => null,
+            'enforce_format'   => false,
+            'requires_number'  => true,
+            'has_expiry'       => true,
+            'requires_expiry'  => false,
+            'requires_mrz'     => false,
+            'strength'         => 'medium',
+            'always_admin'     => true,
+            'is_digital'       => true,
+            'hash_key'         => 'digital_portal',
+            'accepts_detected' => 'any',
+        ],
         'other' => [
             'label'           => 'Other government-issued ID',
             'number_label'    => 'ID number (if any)',
@@ -164,6 +224,32 @@ function id_formats(): array
     ];
 
     return $cfg;
+}
+
+/** Is this a Digital ID type (screenshot / PDF / download of a government app or portal)? */
+function id_format_is_digital(?array $fmt): bool
+{
+    return $fmt !== null && !empty($fmt['is_digital']);
+}
+
+/**
+ * Type keys under which a number could already be stored as a duplicate of $typeKey.
+ * A physical PhilSys card and its ePhilID share one key; a generic digital app/portal can show ANY
+ * ID, so it is compared against every type (and every type is compared against the generic digital keys).
+ * @return string[]
+ */
+function id_duplicate_hash_keys(string $typeKey): array
+{
+    $all = id_formats();
+    $own = $all[$typeKey]['hash_key'] ?? $typeKey;
+    $keys = [$own];
+    foreach ($all as $k => $f) {
+        if (!empty($f['is_digital']) && ($f['accepts_detected'] ?? null) === 'any') $keys[] = $f['hash_key'] ?? $k;   // digital_app, digital_portal
+    }
+    if (($all[$typeKey]['accepts_detected'] ?? null) === 'any') {
+        foreach ($all as $k => $f) $keys[] = $f['hash_key'] ?? $k;
+    }
+    return array_values(array_unique($keys));
 }
 
 /** Map the dropdown label stored in government_ids.id_type to a config key (null if unknown). */
@@ -189,7 +275,7 @@ function id_types_matching_number(string $normalized, string $exceptKey): array
 {
     $hits = [];
     foreach (id_formats() as $key => $f) {
-        if ($key === $exceptKey || $f['number_regex'] === null || $f['strength'] === 'weak') {
+        if ($key === $exceptKey || $f['number_regex'] === null || $f['strength'] === 'weak' || !empty($f['is_digital'])) {
             continue;
         }
         if (preg_match($f['number_regex'], $normalized) === 1) {
