@@ -394,5 +394,6 @@ require __DIR__ . '/../includes/partials/head.php';
     <div class="auth-foot"><a href="login.php">Back to log in</a></div>
   </div>
 </div>
+<script src="<?= e($assetBase ?? '..') ?>/assets/js/mr-safe.js?v=1" defer></script>
 </body>
 </html>

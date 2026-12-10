@@ -1,0 +1,60 @@
+/* Mr Safe — floating FAQ chatbot */
+.ms-root{--ms-brand:#155943;--ms-brand-dark:#092C21;--ms-brand-light:#E4EFE7;--ms-gold:#C6871F;--ms-ink:#161F16;--ms-soft:#5A6252;--ms-cream:#FBF7EF;--ms-paper:#F4EEE1;
+  position:fixed;left:0;top:0;z-index:99999;font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;color:var(--ms-ink)}
+.ms-root *{box-sizing:border-box}
+.ms-bubble{position:fixed;width:62px;height:62px;border-radius:50%;border:0;padding:0;cursor:grab;
+  background:linear-gradient(145deg,#1d7a5b,var(--ms-brand-dark));color:#fff;display:grid;place-items:center;
+  box-shadow:0 10px 28px rgba(9,44,33,.38),0 2px 6px rgba(0,0,0,.2);touch-action:none;user-select:none;-webkit-user-select:none;
+  transition:transform .2s cubic-bezier(.22,.75,.28,1),box-shadow .2s}
+.ms-bubble:hover{transform:scale(1.07)}
+.ms-bubble.ms-drag{cursor:grabbing;transform:scale(1.12);box-shadow:0 16px 36px rgba(9,44,33,.45);transition:none}
+.ms-bubble:focus-visible{outline:3px solid var(--ms-gold);outline-offset:3px}
+.ms-bubble svg{width:30px;height:30px;pointer-events:none}
+.ms-bubble::after{content:"";position:absolute;inset:-6px;border-radius:50%;border:2px solid rgba(21,89,67,.35);animation:ms-pulse 2.4s ease-out infinite;pointer-events:none}
+.ms-open .ms-bubble::after,.ms-bubble.ms-drag::after{animation:none;opacity:0}
+@keyframes ms-pulse{0%{transform:scale(.9);opacity:.8}100%{transform:scale(1.35);opacity:0}}
+.ms-badge{position:absolute;top:-2px;right:-2px;min-width:20px;height:20px;padding:0 5px;border-radius:10px;background:var(--ms-gold);color:#fff;
+  font:700 11px/20px Inter,sans-serif;text-align:center;border:2px solid #fff;pointer-events:none}
+.ms-greet{position:fixed;max-width:210px;background:#fff;border-radius:14px;padding:10px 13px;font-size:13px;line-height:1.35;
+  box-shadow:0 8px 24px rgba(22,31,22,.18);animation:ms-pop .35s cubic-bezier(.22,.75,.28,1);cursor:pointer}
+.ms-greet button{position:absolute;top:-8px;right:-8px;width:20px;height:20px;border-radius:50%;border:0;background:var(--ms-ink);color:#fff;font-size:12px;line-height:20px;padding:0;cursor:pointer}
+.ms-win{position:fixed;width:370px;height:560px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);display:none;flex-direction:column;
+  background:var(--ms-cream);border-radius:20px;overflow:hidden;box-shadow:0 24px 60px rgba(9,44,33,.35),0 0 0 1px rgba(22,31,22,.08);
+  transform-origin:bottom right}
+.ms-open .ms-win{display:flex;animation:ms-pop .28s cubic-bezier(.22,.75,.28,1)}
+@keyframes ms-pop{from{opacity:0;transform:translateY(10px) scale(.94)}to{opacity:1;transform:none}}
+.ms-head{display:flex;align-items:center;gap:11px;padding:14px 14px;background:linear-gradient(135deg,var(--ms-brand),var(--ms-brand-dark));color:#fff;cursor:grab;touch-action:none;user-select:none}
+.ms-avatar{width:40px;height:40px;border-radius:50%;background:rgba(255,255,255,.16);display:grid;place-items:center;position:relative;flex:none}
+.ms-avatar svg{width:24px;height:24px}
+.ms-avatar i{position:absolute;right:0;bottom:0;width:11px;height:11px;border-radius:50%;background:#4ade80;border:2px solid var(--ms-brand-dark)}
+.ms-title{flex:1;min-width:0}
+.ms-title b{display:block;font:600 16px/1.2 Fraunces,Georgia,serif}
+.ms-title span{font-size:12px;opacity:.8}
+.ms-x{width:32px;height:32px;border-radius:50%;border:0;background:rgba(255,255,255,.14);color:#fff;cursor:pointer;display:grid;place-items:center;padding:0;transition:background .15s}
+.ms-x:hover{background:rgba(255,255,255,.28)}
+.ms-x svg{width:16px;height:16px}
+.ms-msgs{flex:1;overflow-y:auto;padding:16px 14px 6px;display:flex;flex-direction:column;gap:8px;scroll-behavior:smooth;background:var(--ms-cream)}
+.ms-row{display:flex;gap:8px;align-items:flex-end;animation:ms-pop .25s ease-out}
+.ms-row.me{justify-content:flex-end}
+.ms-mini{width:26px;height:26px;border-radius:50%;background:var(--ms-brand);color:#fff;display:grid;place-items:center;flex:none}
+.ms-mini svg{width:15px;height:15px}
+.ms-b{max-width:80%;padding:9px 13px;border-radius:18px;font-size:14px;line-height:1.45;word-wrap:break-word;overflow-wrap:anywhere;white-space:pre-wrap}
+.ms-row.bot .ms-b{background:#fff;border-bottom-left-radius:5px;box-shadow:0 1px 2px rgba(22,31,22,.08)}
+.ms-row.me .ms-b{background:var(--ms-brand);color:#fff;border-bottom-right-radius:5px}
+.ms-time{font-size:10.5px;color:#8B927F;margin:0 4px 2px;text-align:center}
+.ms-typing .ms-b{display:flex;gap:4px;padding:13px 14px}
+.ms-typing .ms-b i{width:7px;height:7px;border-radius:50%;background:#8B927F;animation:ms-dot 1.1s infinite}
+.ms-typing .ms-b i:nth-child(2){animation-delay:.15s}.ms-typing .ms-b i:nth-child(3){animation-delay:.3s}
+@keyframes ms-dot{0%,60%,100%{transform:translateY(0);opacity:.4}30%{transform:translateY(-5px);opacity:1}}
+.ms-chips{display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 4px 34px}
+.ms-chip{border:1px solid var(--ms-brand);background:#fff;color:var(--ms-brand);border-radius:16px;padding:6px 12px;font:500 12.5px Inter,sans-serif;cursor:pointer;transition:background .15s,color .15s,transform .1s}
+.ms-chip:hover{background:var(--ms-brand);color:#fff}.ms-chip:active{transform:scale(.96)}
+.ms-form{display:flex;gap:8px;padding:10px 12px 12px;background:#fff;border-top:1px solid rgba(22,31,22,.1)}
+.ms-in{flex:1;border:1px solid rgba(22,31,22,.15);background:var(--ms-cream);border-radius:22px;padding:10px 15px;font:14px Inter,sans-serif;color:var(--ms-ink);outline:none;min-width:0}
+.ms-in:focus{border-color:var(--ms-brand);box-shadow:0 0 0 3px rgba(21,89,67,.15)}
+.ms-send{width:42px;height:42px;border-radius:50%;border:0;background:var(--ms-brand);color:#fff;cursor:pointer;display:grid;place-items:center;flex:none;padding:0;transition:background .15s,transform .1s}
+.ms-send:hover{background:var(--ms-brand-dark)}.ms-send:active{transform:scale(.92)}
+.ms-send svg{width:19px;height:19px}
+.ms-foot{text-align:center;font-size:10.5px;color:#8B927F;padding:0 0 8px;background:#fff}
+@media (max-width:480px){.ms-win{width:calc(100vw - 16px);height:min(560px,calc(100vh - 16px))}}
+@media (prefers-reduced-motion:reduce){.ms-root *{animation:none!important;transition:none!important}}

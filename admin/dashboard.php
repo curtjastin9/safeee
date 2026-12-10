@@ -627,6 +627,7 @@ if ($tab === 'verifications') {
                     (SELECT s.outcome    FROM id_screenings s WHERE s.user_id = u.id AND s.outcome <> 'retry' ORDER BY s.id DESC LIMIT 1) AS screen_outcome,
                     (SELECT s.risk_level FROM id_screenings s WHERE s.user_id = u.id AND s.outcome <> 'retry' ORDER BY s.id DESC LIMIT 1) AS screen_risk,
                     (SELECT (s.reasons LIKE 'Random quality audit%') FROM id_screenings s WHERE s.user_id = u.id AND s.outcome <> 'retry' ORDER BY s.id DESC LIMIT 1) AS screen_audit,
+                    (SELECT (g.id_type LIKE 'Digital ID%') FROM government_ids g WHERE g.user_id = u.id ORDER BY g.id DESC LIMIT 1) AS is_digital_id,
                     (SELECT COUNT(*)     FROM id_appeals a    WHERE a.user_id = u.id AND a.status = 'open') AS open_appeals
              FROM users u WHERE u.verification_status = 'pending'
              ORDER BY open_appeals DESC, FIELD(screen_risk, 'high', 'medium', 'low'), u.created_at ASC"
@@ -658,8 +659,12 @@ if (isset($_GET['verif_detail'])) {
         $us->close();
     } catch (Throwable $e) { $out['user'] = null; }
 
-    try {
-        $gs = $conn->prepare('SELECT id, id_type, front_mime, back_mime, created_at FROM government_ids WHERE user_id = ? ORDER BY created_at DESC LIMIT 1');
+    try {   // live_mime / source_format exist only after sql/digital_id_migration.sql; fall back to the original columns if not
+        try {
+            $gs = $conn->prepare('SELECT id, id_type, front_mime, back_mime, live_mime, source_format, created_at FROM government_ids WHERE user_id = ? ORDER BY created_at DESC LIMIT 1');
+        } catch (Throwable $e) {
+            $gs = $conn->prepare('SELECT id, id_type, front_mime, back_mime, created_at FROM government_ids WHERE user_id = ? ORDER BY created_at DESC LIMIT 1');
+        }
         $gs->bind_param('i', $uid); $gs->execute();
         $out['gov_id'] = $gs->get_result()->fetch_assoc();
         $gs->close();
@@ -1460,9 +1465,10 @@ function tab_link(string $key, string $label, string $current, string $iconPath,
                 <?php if (!empty($v['phone'])): ?><br><span style="color:var(--ink-soft);font-size:11.5px;"><?= e($v['phone']) ?></span><?php endif; ?>
                 <?php
                   $riskCol = ['high' => '#B3452F', 'medium' => '#B7791F', 'low' => '#155943'][$v['screen_risk'] ?? ''] ?? null;
-                  if ($riskCol !== null || !empty($v['open_appeals'])): ?>
+                  if ($riskCol !== null || !empty($v['open_appeals']) || !empty($v['is_digital_id'])): ?>
                   <br>
                   <?php if (!empty($v['open_appeals'])): ?><span style="display:inline-block;margin-top:4px;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:700;background:#F5E6C2;color:#7a5200;">APPEAL</span><?php endif; ?>
+                  <?php if (!empty($v['is_digital_id'])): ?><span style="display:inline-block;margin-top:4px;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:700;background:#E4ECF7;color:#1f3f6b;">DIGITAL ID</span><?php endif; ?>
                   <?php if ($riskCol !== null): ?><span style="display:inline-block;margin-top:4px;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:700;color:#fff;background:<?= $riskCol ?>;"><?= e(strtoupper((string)$v['screen_risk'])) ?> RISK</span>
                   <span style="display:inline-block;margin-top:4px;font-size:10.5px;color:var(--ink-soft);">auto: <?= e((string)$v['screen_outcome']) ?></span><?php endif; ?>
                 <?php endif; ?>
@@ -1577,6 +1583,81 @@ function tab_link(string $key, string $label, string $current, string $iconPath,
         function score_color(s){ return s==null?'#999':(s>=80?'#22c55e':(s>=60?'#eab308':'#ef4444')); }
         function esc(s){ var d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML; }
 
+        // ---- Digital ID block: status badge, WHY, QR detection / authenticity, information matching, expiry, face, forensics ----
+        function renderDigital(sc, data){
+          var ex = sc.extracted || {}, d = ex.digital;
+          if (!d) return '';
+          var by = {}; (sc.checks||[]).forEach(function(c){ by[c.name] = c; });
+          var st = {
+            verified:   {l:'VERIFIED DIGITAL ID',   bg:'#155943', fg:'#fff', box:'#E6F2EC'},
+            unverified: {l:'UNVERIFIED DIGITAL ID', bg:'#6b6b6b', fg:'#fff', box:'#F1F1EE'},
+            suspicious: {l:'SUSPICIOUS DIGITAL ID', bg:'#B7791F', fg:'#fff', box:'#FBF0DC'},
+            invalid:    {l:'INVALID DIGITAL ID',    bg:'#B3452F', fg:'#fff', box:'#FAE6E1'}
+          }[d.status] || {l:String(d.status).toUpperCase(), bg:'#777', fg:'#fff', box:'#F1F1EE'};
+          var qr = d.qr || {};
+          var qrRes = {VERIFIED:'#155943', UNVERIFIED:'#6b6b6b', INVALID:'#B3452F', MISMATCH:'#B7791F'}[qr.result] || '#777';
+          var mark = {match:'<span style="color:#155943;">✓ match</span>', mismatch:'<span style="color:#B3452F;font-weight:700;">✗ mismatch</span>', close:'<span style="color:#B7791F;">≈ close</span>', 'n/a':'<span style="color:#999;">— n/a</span>'};
+          function chk(n){ var c = by[n]; if(!c) return '<span style="color:#999;">not run</span>'; var ic={pass:'✅',fail:'❌',warn:'⚠️',skip:'⏭️',na:'➖'}[c.result]||''; return ic+' '+esc(c.detail); }
+          var h = '<div class="verif-doc-box" style="margin-bottom:14px;background:'+st.box+';">';
+          h += '<h4>Digital ID verification</h4>';
+          h += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;">'
+             + '<span style="padding:4px 12px;border-radius:999px;font-size:12px;font-weight:800;letter-spacing:.03em;background:'+st.bg+';color:'+st.fg+';">'+esc(st.l)+'</span>'
+             + '<span style="font-size:13px;font-weight:600;">'+esc(d.headline||'')+'</span></div>';
+          if (d.notice) h += '<div style="font-size:12.5px;font-weight:700;color:#7a2d1c;margin-bottom:6px;">'+esc(d.notice)+'</div>';
+          if (d.why && d.why.length) {
+            h += '<div style="font-size:12.5px;line-height:1.5;"><strong>Why</strong><ul style="margin:4px 0 8px 18px;padding:0;">';
+            d.why.forEach(function(w){ h += '<li>'+esc(w)+'</li>'; });
+            h += '</ul></div>';
+          }
+          var f = d.file || {}, live = d.live_photo || {};
+          h += '<div class="verif-info-grid">'
+             + '<div class="verif-info-chip"><div class="lbl">Selected Digital ID type</div><div class="val">'+esc((data.gov_id&&data.gov_id.id_type)||'—')+'</div></div>'
+             + '<div class="verif-info-chip"><div class="lbl">Uploaded document</div><div class="val">'+esc((f.source_format||'image').toUpperCase())+(f.pages>1?' · '+esc(f.pages)+' pages':'')+' <span style="color:var(--ink-soft);">(content-sniffed: '+esc(f.sniffed_type||'—')+')</span></div></div>'
+             + '<div class="verif-info-chip"><div class="lbl">QR detection</div><div class="val">'+esc(qr.state||'—')+(qr.state==='decoded'?' · '+esc(qr.payload_kind)+' · '+esc(qr.source):'')+'</div></div>'
+             + '<div class="verif-info-chip"><div class="lbl">QR authenticity result</div><div class="val"><b style="color:'+qrRes+';">'+esc(qr.result||'—')+'</b> · method: '+esc(String(qr.method||'none').replace(/_/g,' '))+(qr.issuer?' · issuer: '+esc(qr.issuer):'')+(qr.domain_trust&&qr.domain_trust!=='n/a'?' · link domain: '+esc(qr.domain_trust):'')+'</div></div>'
+             + '<div class="verif-info-chip"><div class="lbl">Expiration status</div><div class="val">'+chk('expiry')+(qr.qr_expiry?' <span style="color:var(--ink-soft);">(QR says '+esc(qr.qr_expiry)+')</span>':'')+'</div></div>'
+             + '<div class="verif-info-chip"><div class="lbl">Face matching</div><div class="val">'+chk('face_match')+'</div></div>'
+             + '<div class="verif-info-chip"><div class="lbl">Authenticity score</div><div class="val">'+(sc.authenticity_score!=null?esc(sc.authenticity_score)+' / 100':'not analysed')+'</div></div>'
+             + '<div class="verif-info-chip"><div class="lbl">Official verification configured on server</div><div class="val">'+(d.official_verification_configured?'yes':'<b>no</b> — nothing can be VERIFIED yet')+'</div></div>'
+             + '</div>';
+          // QR details / reasons
+          if (qr.reasons && qr.reasons.length) {
+            h += '<div style="margin-top:10px;font-size:12.5px;line-height:1.5;"><strong>QR checks performed</strong><ul style="margin:4px 0 0 18px;padding:0;">';
+            qr.reasons.forEach(function(r){ h += '<li>'+esc(r)+'</li>'; });
+            (qr.notes||[]).forEach(function(r){ h += '<li style="color:#B7791F;">'+esc(r)+'</li>'; });
+            h += '</ul></div>';
+          }
+          // information matching table
+          if (qr.comparison && qr.comparison.length) {
+            h += '<div style="margin-top:10px;font-size:12.5px;"><strong>Information matching</strong>'
+               + '<table style="width:100%;border-collapse:collapse;margin-top:4px;font-size:12px;"><tr style="text-align:left;color:var(--ink-soft);"><th>Field</th><th>In QR</th><th>vs typed</th><th>vs ID image (OCR / vision)</th></tr>';
+            qr.comparison.forEach(function(r){
+              var qv = r.field==='name' ? (qr.qr_name_masked||'') : (r.field==='id_number' ? (qr.qr_id_masked||'') : (r.field==='expiry' ? (qr.qr_expiry||'present') : 'present'));
+              h += '<tr style="border-top:1px solid var(--line);"><td>'+esc(r.label)+'</td><td>'+esc(qv)+'</td><td>'+(mark[r.typed]||esc(r.typed))+'</td><td>'+(mark[r.visible]||esc(r.visible))+'</td></tr>';
+            });
+            h += '</table></div>';
+          } else {
+            h += '<div style="margin-top:10px;font-size:12.5px;"><strong>Information matching:</strong> '+chk('qr_match')+'</div>';
+          }
+          // OCR results + forensic warnings
+          h += '<div style="margin-top:10px;font-size:12.5px;line-height:1.5;"><strong>OCR / vision results</strong><ul style="margin:4px 0 0 18px;padding:0;">'
+             + ['name_match','ocr_number','ocr_expiry','ocr_id_type'].map(function(n){ return by[n] ? '<li>'+esc(n.replace(/_/g,' '))+': '+chk(n)+'</li>' : ''; }).join('')
+             + '</ul></div>';
+          h += '<div style="margin-top:10px;font-size:12.5px;line-height:1.5;"><strong>Forensic warnings</strong><ul style="margin:4px 0 0 18px;padding:0;">'
+             + ['authenticity','capture_type','duplicate_number','duplicate_image','qr_duplicate','face_duplicate'].map(function(n){ return by[n] ? '<li>'+esc(n.replace(/_/g,' '))+': '+chk(n)+'</li>' : ''; }).join('')
+             + (d.forensic_notes||[]).map(function(r){ return '<li style="color:var(--ink-soft);">'+esc(r)+'</li>'; }).join('')
+             + '</ul></div>';
+          if (live.present) {
+            var ls = base+'/image.php?type=id_live&id='+(data.gov_id?data.gov_id.id:0);
+            h += '<div style="margin-top:10px;font-size:12.5px;"><strong>Live photo in the official app/site</strong> (extra evidence only, NOT proof) — QR in it: '+esc(live.qr_state||'—')+'<br>'
+               + '<img src="'+esc(ls)+'" class="verif-doc-img" style="max-width:240px;margin-top:6px;" onclick="openLightbox(\''+esc(ls)+'\');" alt="Live photo"></div>';
+          } else {
+            h += '<div style="margin-top:10px;font-size:12.5px;color:var(--ink-soft);">No live photo of the Digital ID inside the official app/site was supplied.</div>';
+          }
+          h += '</div>';
+          return h;
+        }
+
         // ---- Automatic ID screening block (outcome, risk, per-check list, reasons, typed vs extracted name) ----
         function normName(n){ return String(n||'').toUpperCase().replace(/[^A-Z ]/g,' ').replace(/\s+/g,' ').trim(); }
         function renderScreening(data){
@@ -1588,6 +1669,7 @@ function tab_link(string $key, string $label, string $current, string $iconPath,
           if (!sc) {
             return h + '<div style="font-size:12.5px;color:var(--ink-soft);margin-bottom:12px;">No automatic screening result for this account (submitted before screening was enabled, or the migration has not been run).</div>';
           }
+          h += renderDigital(sc, data);
           var riskCol = {high:'#B3452F', medium:'#B7791F', low:'#155943'}[sc.risk_level] || '#777';
           var outLbl  = {pass:'AUTO-PASS', admin:'SENT TO ADMIN', reject:'AUTO-REJECTED', retry:'RETAKE REQUESTED'}[sc.outcome] || sc.outcome;
           h += '<div class="verif-doc-box" style="margin-bottom:14px;">';
@@ -1662,6 +1744,11 @@ function tab_link(string $key, string $label, string $current, string $iconPath,
               var backSrc = base+'/image.php?type=id_back&id='+data.gov_id.id;
               html += '<div style="margin:10px 0 6px;font-size:11.5px;color:var(--ink-soft);">Back</div>';
               html += '<img src="'+esc(backSrc)+'" class="verif-doc-img" onclick="openLightbox(\''+esc(backSrc)+'\');" alt="ID Back">';
+            }
+            if(data.gov_id.live_mime){
+              var liveSrc2 = base+'/image.php?type=id_live&id='+data.gov_id.id;
+              html += '<div style="margin:10px 0 6px;font-size:11.5px;color:var(--ink-soft);">Live photo (Digital ID in its app/site)</div>';
+              html += '<img src="'+esc(liveSrc2)+'" class="verif-doc-img" onclick="openLightbox(\''+esc(liveSrc2)+'\');" alt="Live photo">';
             }
           } else {
             html += '<div style="padding:30px;text-align:center;color:var(--ink-soft);font-size:13px;background:#f5f5f5;border-radius:8px;">No ID document uploaded yet.</div>';

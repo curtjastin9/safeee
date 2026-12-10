@@ -244,5 +244,6 @@ document.getElementById('face-login-btn').addEventListener('click', function () 
   });
 });
 </script>
+<script src="<?= e($assetBase ?? '..') ?>/assets/js/mr-safe.js?v=1" defer></script>
 </body>
 </html>

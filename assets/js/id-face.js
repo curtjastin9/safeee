@@ -29,6 +29,11 @@
   }
 
   async function describeFile(file) {
+    // Digital ID PDF: render page 1 to a canvas (digital-id-qr.js / pdf.js) and look for the face on that.
+    if ((file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '')) && window.SafeTradeDigitalQR) {
+      var pcv = await window.SafeTradeDigitalQR.fileToCanvas(file, 1600);
+      return detectOnCanvas(pcv, 1);
+    }
     var loaded = await loadImage(file);
     try {
       var img = loaded.img;
@@ -38,7 +43,14 @@
       cv.width = Math.round(img.naturalWidth * scale);
       cv.height = Math.round(img.naturalHeight * scale);
       cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+      return await detectOnCanvas(cv, scale);
+    } finally {
+      URL.revokeObjectURL(loaded.url);
+    }
+  }
 
+  async function detectOnCanvas(cv, scale) {
+    {
       await window.SafeTradeFace.loadModels();
       // ID photos are small inside a big picture, so use a larger detector input and a lower threshold than the selfie flow.
       var opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 608, scoreThreshold: 0.3 });
@@ -53,8 +65,6 @@
         score: best.detection.score,
         box: Math.round(best.detection.box.width / scale),
       };
-    } finally {
-      URL.revokeObjectURL(loaded.url);
     }
   }
 

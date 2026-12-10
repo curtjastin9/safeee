@@ -137,5 +137,6 @@ require __DIR__ . '/../includes/partials/head.php';
     <?php endif; ?>
   </div>
 </div>
+<script src="<?= e($assetBase ?? '..') ?>/assets/js/mr-safe.js?v=1" defer></script>
 </body>
 </html>

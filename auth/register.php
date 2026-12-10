@@ -52,22 +52,38 @@ function save_face_snapshot(int $userId, mixed $dataUrl): ?array
     return $result['success'] ? ['data' => $result['data'], 'mime' => $result['mime']] : null;
 }
 
-function save_verification_photo(array $file, int $userId, string $destDir): array
+/**
+ * Validate (by CONTENT, never by extension) and compress one uploaded ID image into a JPEG blob.
+ * $allowPdf (Digital ID types only): a PDF is accepted, validated and RASTERISED to JPEG page images; the PDF itself is never stored.
+ * Extra keys for the Digital ID flow: work_path (raster file to run the quality gate / hashes / forensics on), extra_blobs, pages,
+ * source_format, original_sha256, prep (call did_cleanup($result['prep']) when done).
+ */
+function save_verification_photo(array $file, int $userId, string $destDir, bool $allowPdf = false): array
 {
-    $allowedMime = ['image/jpeg', 'image/png', 'image/webp'];
-    if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK)
-        return ['success' => false, 'data' => null, 'mime' => null, 'error' => 'upload failed'];
-    $size = (int)($file['size'] ?? 0);
-    $maxBytes = MAX_UPLOAD_MB * 1024 * 1024;
-    if ($size <= 0 || $size > $maxBytes)
-        return ['success' => false, 'data' => null, 'mime' => null, 'error' => 'file is over the ' . MAX_UPLOAD_MB . 'MB limit'];
-    $info = @getimagesize($file['tmp_name']);
-    if ($info === false || !in_array($info['mime'], $allowedMime, true))
-        return ['success' => false, 'data' => null, 'mime' => null, 'error' => 'not a recognized JPG/PNG/WEBP image'];
-    $result = compress_image_to_blob($file['tmp_name']);
-    if (!$result['success'])
-        return ['success' => false, 'data' => null, 'mime' => null, 'error' => $result['error'] ?? 'could not be processed'];
-    return ['success' => true, 'data' => $result['data'], 'mime' => $result['mime'], 'error' => null];
+    $fail = static fn(string $m): array => ['success' => false, 'data' => null, 'mime' => null, 'error' => $m];
+    $prep = did_prepare_upload($file, $allowPdf);
+    if (!$prep['ok']) { did_cleanup($prep); return $fail((string) $prep['error']); }
+    $result = compress_image_to_blob((string) $prep['work_path']);
+    if (!$result['success']) { did_cleanup($prep); return $fail($result['error'] ?? 'could not be processed'); }
+    $extra = [];
+    foreach ($prep['extra_paths'] as $xp) {            // PDF pages 2..n
+        $x = compress_image_to_blob($xp);
+        if ($x['success']) $extra[] = ['data' => $x['data'], 'mime' => $x['mime']];
+    }
+    return ['success' => true, 'data' => $result['data'], 'mime' => $result['mime'], 'error' => null,
+            'work_path' => $prep['work_path'], 'extra_blobs' => $extra, 'pages' => $prep['pages'], 'source_format' => $prep['kind'],
+            'original_sha256' => $prep['original_sha256'], 'prep' => $prep];
+}
+
+/** Does government_ids already have the Digital ID columns (sql/digital_id_migration.sql)? */
+function government_ids_has_digital_columns(mysqli $conn): bool
+{
+    static $has = null;
+    if ($has === null) {
+        try { $has = $conn->query("SHOW COLUMNS FROM government_ids LIKE 'live_data'")->num_rows > 0; }
+        catch (Throwable $e) { $has = false; }
+    }
+    return $has;
 }
 
 $errors   = [];
@@ -253,19 +269,32 @@ if ($step === 'id' && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['id
         }
     }
 
-    $frontResult = $backResult = null;
+    $isDigital = id_format_is_digital($fmt);   // Digital IDs: PDF intake, QR check, optional live photo, ID-type-aware rules
+    $frontResult = $backResult = $liveResult = null;
+    $tempPreps = [];
+    register_shutdown_function(static function () use (&$tempPreps): void { foreach ($tempPreps as $tp) did_cleanup($tp); });
     if (!$idErrors) {
-        $frontResult = save_verification_photo($_FILES['id_front'], 0, '');
+        $frontResult = save_verification_photo($_FILES['id_front'], 0, '', $isDigital);
         if (!$frontResult['success']) $idErrors[] = 'Front photo: ' . $frontResult['error'];
+        else $tempPreps[] = $frontResult['prep'];
     }
     if (!$idErrors && !empty($_FILES['id_back']['name'])) {
-        $backResult = save_verification_photo($_FILES['id_back'], 0, '');
+        $backResult = save_verification_photo($_FILES['id_back'], 0, '', false);
         if (!$backResult['success']) $idErrors[] = 'Back photo: ' . $backResult['error'];
+        else $tempPreps[] = $backResult['prep'];
+    } elseif (!$idErrors && $isDigital && !empty($frontResult['extra_blobs'])) {
+        $backResult = ['success' => true] + $frontResult['extra_blobs'][0] + ['error' => null];   // page 2 of the PDF becomes the "back"
     }
+    if (!$idErrors && $isDigital && !empty($_FILES['id_live']['name'])) {
+        $liveResult = save_verification_photo($_FILES['id_live'], 0, '', false);
+        if (!$liveResult['success']) $idErrors[] = 'Live photo: ' . $liveResult['error'];
+        else $tempPreps[] = $liveResult['prep'];
+    }
+    $workPath = $frontResult['work_path'] ?? ($_FILES['id_front']['tmp_name'] ?? '');
 
     // STEP 0 — quality gate (before any account is created). Not fraud, not counted.
     if (!$idErrors && ID_SCREEN_ENABLED) {
-        $gate = id_quality_gate($_FILES['id_front']['tmp_name']);
+        $gate = id_quality_gate($workPath, $fmt);
         if (!$gate['ok']) {
             $idRetryNotes = $gate['issues'];
             try {
@@ -274,9 +303,38 @@ if ($step === 'id' && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['id
         }
     }
 
+    // Digital ID: find the QR on the SERVER (authoritative) and keep the browser's jsQR result only as an untrusted fallback hint.
+    $qrInput = ['state' => 'absent', 'payload' => '', 'source' => 'none', 'notes' => []];
+    $liveInfo = ['present' => false, 'qr_state' => null];
+    $fileInfo = [];
+    if (!$idErrors && !$idRetryNotes && $isDigital) {
+        $serverQr = [did_qr_decode_file($workPath) + ['where' => 'front']];
+        foreach (array_slice((array) ($frontResult['prep']['extra_paths'] ?? []), 0, 2) as $i => $xp) $serverQr[] = did_qr_decode_file($xp) + ['where' => 'page' . ($i + 2)];
+        $liveQr = null;
+        if ($liveResult !== null) {
+            $liveQr = did_qr_decode_file($liveResult['work_path']) + ['where' => 'live'];
+            $serverQr[] = $liveQr;
+            $liveInfo = ['present' => true, 'qr_state' => $liveQr['state'] === 'decoded' ? 'decoded' : ($liveQr['state'] === 'none' ? 'none found' : 'not checked (no server QR decoder)')];
+        }
+        $qrInput = digid_resolve_qr_input($serverQr, [
+            'status'  => (string) ($_POST['qr_status'] ?? ''),
+            'payload' => (string) ($_POST['qr_payload'] ?? ''),
+            'where'   => (string) ($_POST['qr_where'] ?? ''),
+        ]);
+        $fileInfo = ['source_format' => $frontResult['source_format'], 'pages' => $frontResult['pages'], 'sniffed_type' => $frontResult['prep']['sniffed'] ?? null];
+        // Step-up: no readable QR AND no live photo of the ID inside the official app/site -> ask for one (not a rejection, not counted).
+        if (ID_SCREEN_ENABLED && $qrInput['state'] !== 'decoded' && $liveResult === null) {
+            $idRetryNotes = ['We could not find a readable QR code on your Digital ID. Please either upload a screenshot where the whole QR code is clear and uncovered, '
+                . 'or add the optional "Live photo" below: a photo of your phone or screen showing the Digital ID open inside the official government app or website.'];
+            try { id_screening_record_retry($conn, $isResume ? (int) $idResume['id'] : null, $attemptsUsed + 1, ['issues' => $idRetryNotes, 'metrics' => ['digital_id' => 'qr_missing']]); }
+            catch (Throwable $e) { error_log('[SafeTrade] retry log failed: ' . $e->getMessage()); }
+        }
+    }
+
     if (!$idErrors && !$idRetryNotes) {
-        $hashes    = id_image_hashes($_FILES['id_front']['tmp_name']);
-        $forensics = id_file_forensics($_FILES['id_front']['tmp_name']);   // Phase 2: raw-file metadata signals (weak, local)
+        $hashes    = id_image_hashes($workPath);
+        if ($isDigital && ($frontResult['source_format'] ?? '') === 'pdf' && !empty($frontResult['original_sha256'])) $hashes['sha256'] = $frontResult['original_sha256'];   // duplicate PDF = same file
+        $forensics = id_file_forensics($workPath, $fmt);   // Phase 2: raw-file metadata signals (weak, local; Digital-ID aware)
         $created = false;
         $targetId = 0;
         $govRowId = 0;
@@ -333,8 +391,16 @@ if ($step === 'id' && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['id
                     $stmt->bind_param('i', $targetId);
                     $stmt->execute();
                     $stmt->close();
-                    $stmt = $conn->prepare('INSERT INTO government_ids (user_id, id_type, front_path, back_path, front_data, front_mime, back_data, back_mime, image_hash, image_phash) VALUES (?,?,?,?,?,?,?,?,?,?)');
-                    $stmt->bind_param('isssssssss', $targetId, $idType, $emptyPath, $emptyPath, $frontData, $frontMime, $backData, $backMime, $imgHash, $imgPhash);
+                    if (government_ids_has_digital_columns($conn)) {
+                        $liveData = $liveResult['data'] ?? null;
+                        $liveMime = $liveResult['mime'] ?? null;
+                        $srcFmt   = $isDigital ? (string) ($frontResult['source_format'] ?? 'image') : null;
+                        $stmt = $conn->prepare('INSERT INTO government_ids (user_id, id_type, front_path, back_path, front_data, front_mime, back_data, back_mime, image_hash, image_phash, live_data, live_mime, source_format) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)');
+                        $stmt->bind_param('issssssssssss', $targetId, $idType, $emptyPath, $emptyPath, $frontData, $frontMime, $backData, $backMime, $imgHash, $imgPhash, $liveData, $liveMime, $srcFmt);
+                    } else {   // Digital ID migration not run yet: store without the live photo
+                        $stmt = $conn->prepare('INSERT INTO government_ids (user_id, id_type, front_path, back_path, front_data, front_mime, back_data, back_mime, image_hash, image_phash) VALUES (?,?,?,?,?,?,?,?,?,?)');
+                        $stmt->bind_param('isssssssss', $targetId, $idType, $emptyPath, $emptyPath, $frontData, $frontMime, $backData, $backMime, $imgHash, $imgPhash);
+                    }
                     $stmt->execute();
                     $govRowId = (int) $conn->insert_id;
                     $stmt->close();
@@ -359,6 +425,9 @@ if ($step === 'id' && $_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['id
                         'attempt_no'      => $attemptsUsed + 1,
                         'registered_name' => $regName,
                         'forensics'       => $forensics,
+                        'qr'              => $qrInput,      // Digital ID only (server-decoded QR, or the browser's as an untrusted fallback)
+                        'live'            => $liveInfo,
+                        'file'            => $fileInfo,
                         'id_face'         => id_face_parse_post($_POST),   // Phase 3: descriptor of the face ON the ID (from the browser)
                     ]);
                     $outcome = $screen['outcome'];
@@ -898,7 +967,7 @@ $pageTitle = 'Verify your ID · SafeTrade';
 $assetBase = '..';
 require __DIR__ . '/../includes/partials/head.php';
 
-$idOrder   = ['philsys', 'drivers_license', 'passport', 'umid', 'sss', 'philhealth', 'postal', 'voters', 'other'];
+$idOrder   = ['philsys', 'drivers_license', 'passport', 'umid', 'sss', 'philhealth', 'postal', 'voters', 'digital_ephilid', 'digital_app', 'digital_portal', 'other'];
 $idFormats = id_formats();
 $idAttemptsUsed = $idResume ? (int) $idResume['id_attempts'] : 0;
 $idExhausted    = $idResume !== null && $idAttemptsUsed >= ID_MAX_ATTEMPTS;
@@ -906,7 +975,8 @@ $idLastReject   = $idResume ? id_screening_latest(db(), (int) $idResume['id'], '
 $idJs = [];
 foreach ($idFormats as $k => $f) {
     $idJs[$f['label']] = ['number_label' => $f['number_label'], 'example' => $f['number_example'], 'expiry' => (bool) $f['requires_expiry'],
-                          'has_expiry' => (bool) $f['has_expiry'], 'mrz' => (bool) $f['requires_mrz'], 'number' => (bool) $f['requires_number']];
+                          'has_expiry' => (bool) $f['has_expiry'], 'mrz' => (bool) $f['requires_mrz'], 'number' => (bool) $f['requires_number'],
+                          'digital' => !empty($f['is_digital'])];
 }
 ?>
 <div class="auth-shell">
@@ -968,7 +1038,15 @@ foreach ($idFormats as $k => $f) {
       </div>
       <div class="field">
         <label>Front of ID <span style="font-weight:400;color:var(--ink-soft);">(whole card visible, sharp, no glare)</span></label>
-        <input type="file" name="id_front" accept="image/jpeg,image/png,image/webp" required>
+        <input type="file" name="id_front" id="id_front" accept="image/jpeg,image/png,image/webp" required>
+        <div id="id_digital_hint" style="display:none;font-size:12.5px;margin-top:6px;color:var(--ink-soft);line-height:1.5;">
+          <strong>Digital ID:</strong> upload a screenshot, the downloaded image<?= did_pdf_supported() ? ', or the PDF (max ' . (int) DID_PDF_MAX_MB . ' MB, ' . (int) DID_PDF_MAX_PAGES . ' pages)' : '' ?>.
+          Screenshots are fine — please keep the QR code fully visible and unedited. Do not crop, retouch or re-save it in an editor.
+        </div>
+        <input type="hidden" name="qr_status" id="qr_status" value="">
+        <input type="hidden" name="qr_payload" id="qr_payload" value="">
+        <input type="hidden" name="qr_where" id="qr_where" value="">
+        <div id="qr_msg" style="font-size:12.5px;margin-top:6px;min-height:16px;"></div>
         <input type="hidden" name="id_face_status" id="id_face_status" value="">
         <input type="hidden" name="id_face_descriptor" id="id_face_descriptor" value="">
         <input type="hidden" name="id_face_score" id="id_face_score" value="">
@@ -980,6 +1058,11 @@ foreach ($idFormats as $k => $f) {
         <label>Back of ID <span style="font-weight:400;color:var(--ink-soft);">(optional, if it has info on it)</span></label>
         <input type="file" name="id_back" accept="image/jpeg,image/png,image/webp">
       </div>
+      <div class="field" id="id_live_wrap" style="display:none;">
+        <label>Live photo <span style="font-weight:400;color:var(--ink-soft);">(Digital ID — optional, but needed if we cannot read your QR code)</span></label>
+        <input type="file" name="id_live" id="id_live" accept="image/jpeg,image/png,image/webp">
+        <div style="font-size:12.5px;margin-top:6px;color:var(--ink-soft);line-height:1.5;">A photo of your phone or screen showing the Digital ID open inside the official government app or website. It is extra evidence for the reviewer, not proof on its own.</div>
+      </div>
 
       <div style="margin-top:14px;padding:12px 14px;border-radius:12px;background:var(--brand-light);font-size:12.5px;line-height:1.55;color:var(--ink);">
         <strong>Data Privacy Notice (Republic Act No. 10173, Data Privacy Act of 2012).</strong>
@@ -987,6 +1070,7 @@ foreach ($idFormats as $k => $f) {
         The face on your ID photo is read in your browser and only its numeric face data is sent, to compare with the face you registered.
         Your ID number is stored only as a salted hash; images and face data are visible only to authorised administrators and are deleted if your registration is rejected and removed.
         Automated checks may decide your verification, and you can always ask an admin to review it.
+        <?php if (did_pdf_supported()): ?>PDF files are converted to images on SafeTrade's server and the PDF itself is not kept.<?php endif; ?>
         <?php if (id_ocr_enabled()): ?>The text on your ID is read automatically on SafeTrade's own server.<?php endif; ?>
         <?php if (id_vision_enabled()): ?><strong>Your ID image is also sent to a third-party AI service outside SafeTrade's servers</strong> to read it and look for signs of editing.<?php endif; ?>
         You may access, correct or request deletion of your data by contacting support.
@@ -1018,6 +1102,9 @@ foreach ($idFormats as $k => $f) {
 <script>window.SAFETRADE_BASE = '<?= e(BASE_URL) ?>';</script>
 <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
 <script src="<?= e($assetBase) ?>/assets/js/face-auth.js"></script>
+<script src="<?= e($assetBase) ?>/assets/js/vendor/jsQR.js"></script>
+<script src="<?= e($assetBase) ?>/assets/js/digital-id-qr.js"></script>
+<script>window.SAFETRADE_PDF_OK = <?= did_pdf_supported() ? 'true' : 'false' ?>;</script>
 <script src="<?= e($assetBase) ?>/assets/js/id-face.js"></script>
 <script>
 (function () {
@@ -1035,6 +1122,11 @@ foreach ($idFormats as $k => $f) {
     expWrap.style.display = (c.expiry || c.has_expiry) ? '' : 'none';
     expOpt.textContent = c.expiry ? '' : '(if your ID has one)';
     mrz.style.display = c.mrz ? '' : 'none';
+    var dig = !!c.digital, front = document.getElementById('id_front');
+    document.getElementById('id_digital_hint').style.display = dig ? '' : 'none';
+    document.getElementById('id_live_wrap').style.display = dig ? '' : 'none';
+    if (front) front.setAttribute('accept', (dig && window.SAFETRADE_PDF_OK) ? 'image/jpeg,image/png,image/webp,application/pdf' : 'image/jpeg,image/png,image/webp');
+    if (window.SafeTradeDigitalQR) window.SafeTradeDigitalQR.setEnabled(dig);
   }
   sel.addEventListener('change', sync);
   sync();

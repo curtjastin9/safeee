@@ -1,0 +1,27 @@
+{
+  "_README": "Copy to config/digital_id_issuers.json to enable OFFICIAL verification of Digital ID QR codes. Ships EMPTY on purpose: no government key or URL is guessed or hard-coded. Fill an entry ONLY with values the issuer itself gave you (developer / accreditation documentation) and write who or what confirmed them in 'confirmed_by'. Entries without a non-empty 'confirmed_by' are ignored. See README_DIGITAL_ID.md.",
+  "issuers": {
+    "example-issuer": {
+      "enabled": false,
+      "label": "Name of the issuing agency",
+      "trusted_domains": ["verify.issuer.example"],
+      "iss_values": ["value of the 'iss' claim the issuer uses, if it signs JWTs"],
+      "keys": [
+        {
+          "kid": "key id from the issuer",
+          "alg": "ES256",
+          "public_key_pem": "-----BEGIN PUBLIC KEY-----\nPASTE THE ISSUER-PROVIDED PUBLIC KEY\n-----END PUBLIC KEY-----",
+          "confirmed_by": "e.g. 'Agency X developer portal, section Y, retrieved 2026-01-01 by <your name>'"
+        }
+      ],
+      "endpoint": {
+        "mode": "qr_url",
+        "valid_path": "data.valid",
+        "valid_values": [true],
+        "invalid_values": [false],
+        "fields": { "name": "data.name", "id_number": "data.id_number", "expiry": "data.expiry" },
+        "confirmed_by": "e.g. 'Agency X verification API documentation v2, authorised for SafeTrade by <contact>'"
+      }
+    }
+  }
+}
